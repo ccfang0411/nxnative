@@ -1,16 +1,13 @@
-"""A store only a dispatch's first invocation makes (dmsh_build.py first_store): recognised exactly, taken out of the shader for the host; anything else stays. The pattern is Splatoon Raiders' Hoian_Proc 029d9c3ec1fcb39f."""
+"""A store only a dispatch's first invocation makes (dmsh_rewrite.py first_store): recognised exactly, taken out of the shader for the host; anything else stays. The pattern is Splatoon Raiders' Hoian_Proc 029d9c3ec1fcb39f."""
 import ast
 from pathlib import Path
 import re
+import sys
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
-tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
-selected = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name == 'first_store')
-            or (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in ('FIRST_STORE', 'FIRST_STORE_2D') for t in n.targets))]
-scope = {'re': re}
-exec(compile(ast.Module(body=selected, type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), scope)
-first_store = scope['first_store']
+sys.path.insert(0, str(TOOLS))
+from dmsh_rewrite import first_store   # noqa: E402
 
 BODY = """    float _59 = as_type<float>(gl_WorkGroupID.x);
     float _61 = as_type<float>(gl_LocalInvocationID.x);
@@ -38,6 +35,53 @@ class FirstStore(unittest.TestCase):
     def test_two_stores(self):
         src = (BODY % (5, '!=')).replace('= 0u;', '= 0u;\n        (*spvDescriptorSet0.cp_s2)._m0[3] = 7u;')
         self.assertEqual(first_store(src, [32, 1, 1])[1], [('cp_s0', 1, 0), ('cp_s2', 3, 7)])
+
+    def test_bounded_stores(self):
+        bounded = (
+            'bool _80 = (1u + (*spvDescriptorSet0.cp_c27)._m0[0].x) < (*spvDescriptorSet0.cp_c27)._m0[0].y;\n'
+            '        if (_80)\n'
+            '        {\n'
+            '            (*spvDescriptorSet0.cp_s0)._m0[_80 ? 1 : 0] = 0u;\n'
+            '        }\n'
+            '        bool _81 = (0u + (*spvDescriptorSet0.cp_c27)._m0[1].z) < (*spvDescriptorSet0.cp_c27)._m0[1].w;\n'
+            '        if (_81)\n'
+            '        {\n'
+            '            (*spvDescriptorSet0.cp_s2)._m0[0] = 7u;\n'
+            '        }'
+        )
+        src = (BODY % (5, '!=')).replace('(*spvDescriptorSet0.cp_s0)._m0[1] = 0u;', bounded)
+        out, stores = first_store(src, [32, 1, 1])
+        self.assertEqual(stores, [('cp_s0', 1, 0), ('cp_s2', 0, 7)])
+        self.assertNotIn('if (!_71)', out)
+        self.assertIn('int _73 = as_type<int>(_61) + _63;', out)
+
+    def test_bounded_bool_index(self):   # SPIRV-Cross simplifies OpSelect(c, 1, 0) for word 1 to int(c)
+        bounded = (
+            'bool _80 = (uint(0) + (*spvDescriptorSet0.cp_c27)._m0[0].x) < (*spvDescriptorSet0.cp_c27)._m0[0].y;\n'
+            '        if (_80)\n'
+            '        {\n'
+            '            (*spvDescriptorSet0.cp_s0)._m0[_80 ? 0 : 0] = 0u;\n'
+            '        }\n'
+            '        bool _81 = (uint(1) + (*spvDescriptorSet0.cp_c27)._m0[0].x) < (*spvDescriptorSet0.cp_c27)._m0[0].y;\n'
+            '        if (_81)\n'
+            '        {\n'
+            '            (*spvDescriptorSet0.cp_s0)._m0[int(_81)] = 0u;\n'
+            '        }\n'
+            '        bool _82 = (uint(2) + (*spvDescriptorSet0.cp_c27)._m0[0].x) < (*spvDescriptorSet0.cp_c27)._m0[0].y;\n'
+            '        if (_82)\n'
+            '        {\n'
+            '            (*spvDescriptorSet0.cp_s0)._m0[_82 ? 2 : 0] = 0u;\n'
+            '        }'
+        )
+        src = (BODY % (5, '!=')).replace('(*spvDescriptorSet0.cp_s0)._m0[1] = 0u;', bounded)
+        out, stores = first_store(src, [32, 1, 1])
+        self.assertEqual(stores, [('cp_s0', 0, 0), ('cp_s0', 1, 0), ('cp_s0', 2, 0)])
+        self.assertNotIn('if (!_71)', out)
+        self.assertIn('int _73 = as_type<int>(_61) + _63;', out)
+        bad_var = src.replace('_m0[int(_81)]', '_m0[int(_73)]')
+        self.assertEqual(first_store(bad_var, [32, 1, 1]), (bad_var, []))
+        bad_cond = src.replace('if (_81)', 'if (_80)')
+        self.assertEqual(first_store(bad_cond, [32, 1, 1]), (bad_cond, []))
 
     def test_other_shapes_stay(self):
         for src, local in ((BODY % (4, '!='), [32, 1, 1]),   # the shift is not the local size: not one invocation
